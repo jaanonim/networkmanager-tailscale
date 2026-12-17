@@ -1,0 +1,11 @@
+{
+    "KPlugin": {
+        "Category": "VPNService",
+        "Name": "Tailscale",
+        "Description": "Connect to a saved Tailscale account",
+        "Icon": "network-vpn",
+        "EnabledByDefault": false,
+        "Version": "0.3.0"
+    },
+    "X-NetworkManager-Services": "org.freedesktop.NetworkManager.tailscale"
+}

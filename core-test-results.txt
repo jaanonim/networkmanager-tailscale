@@ -1,0 +1,28 @@
+=== RUN   TestValidIDs
+--- PASS: TestValidIDs (0.00s)
+=== RUN   TestGateway
+--- PASS: TestGateway (0.00s)
+=== RUN   TestConnectAndDisconnect
+--- PASS: TestConnectAndDisconnect (0.00s)
+=== RUN   TestAlreadyRunning
+--- PASS: TestAlreadyRunning (0.00s)
+=== RUN   TestUnknownProfile
+--- PASS: TestUnknownProfile (0.00s)
+=== RUN   TestExternalSwitch
+--- PASS: TestExternalSwitch (0.00s)
+=== RUN   TestExternalDown
+--- PASS: TestExternalDown (0.00s)
+=== RUN   TestLoginRequired
+--- PASS: TestLoginRequired (0.00s)
+=== RUN   TestMachineApproval
+--- PASS: TestMachineApproval (0.00s)
+=== RUN   TestActivationTimeout
+--- PASS: TestActivationTimeout (0.09s)
+=== RUN   TestFailedSwitchDoesNotStopOldProfile
+--- PASS: TestFailedSwitchDoesNotStopOldProfile (0.00s)
+=== RUN   TestCleanupFailureReported
+--- PASS: TestCleanupFailureReported (0.00s)
+=== RUN   TestInvalidGatewayCleanup
+--- PASS: TestInvalidGatewayCleanup (0.00s)
+PASS
+ok  	tailscale.com/cmd/nm-tailscale/core	0.095s

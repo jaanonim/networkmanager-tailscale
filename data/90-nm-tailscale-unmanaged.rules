@@ -1,0 +1,1 @@
+ACTION!="remove", SUBSYSTEM=="net", KERNEL=="tailscale0", ENV{NM_UNMANAGED}="1"
