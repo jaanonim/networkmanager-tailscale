@@ -1,6 +1,6 @@
 { lib, stdenvNoCC, tailscale, networkmanager }:
 # Reuse nixpkgs' exact Tailscale source, toolchain and fixed-output vendor tree.
-# Build only our two binaries. No patched/rebuilt tailscaled, no fake vendorHash.
+# Build only our three binaries. No patched/rebuilt tailscaled, no fake vendorHash.
 assert lib.assertMsg (tailscale ? goModules && tailscale ? src && !(tailscale.proxyVendor or false))
   "nm-tailscale requires a nixpkgs Tailscale derivation exposing its vendored Go modules";
 stdenvNoCC.mkDerivation {
@@ -35,6 +35,7 @@ stdenvNoCC.mkDerivation {
     mkdir -p bin
     go build -ldflags '-s -w -buildid=' -o bin/nm-tailscale-service ./cmd/nm-tailscale/cmd/nm-tailscale-service
     go build -ldflags '-s -w -buildid= -X main.nmcli=${lib.getExe' networkmanager "nmcli"}' -o bin/nm-tailscale-import ./cmd/nm-tailscale/cmd/nm-tailscale-import
+    go build -ldflags '-s -w -buildid=' -o bin/nm-tailscale-sync ./cmd/nm-tailscale/cmd/nm-tailscale-sync
     runHook postBuild
   '';
   doCheck = true;
@@ -48,6 +49,11 @@ stdenvNoCC.mkDerivation {
     runHook preInstall
     install -Dm755 bin/nm-tailscale-service "$out/libexec/nm-tailscale-service"
     install -Dm755 bin/nm-tailscale-import "$out/bin/nm-tailscale-import"
+    install -Dm755 bin/nm-tailscale-sync "$out/libexec/nm-tailscale-sync"
+    install -Dm644 ${./data/nm-tailscale-sync.service} "$out/lib/systemd/system/nm-tailscale-sync.service"
+    substituteInPlace "$out/lib/systemd/system/nm-tailscale-sync.service" \
+      --replace-fail @sync@ "$out/libexec/nm-tailscale-sync"
+    install -Dm644 ${./data/nm-tailscale-sync.conf} "$out/lib/systemd/system/NetworkManager.service.d/90-nm-tailscale-sync.conf"
     install -Dm644 ${./data/nm-tailscale-service.name} "$out/lib/NetworkManager/VPN/nm-tailscale-service.name"
     substituteInPlace "$out/lib/NetworkManager/VPN/nm-tailscale-service.name" \
       --replace-fail @service@ "$out/libexec/nm-tailscale-service"
