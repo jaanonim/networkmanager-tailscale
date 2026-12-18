@@ -36,3 +36,29 @@ func TestRejectedByNM(t *testing.T) {
 		t.Fatal("treated an ambiguous error as a rejection")
 	}
 }
+
+func TestRelevantNMEvent(t *testing.T) {
+	for _, tc := range []struct {
+		s *dbus.Signal
+		want bool
+	}{
+		{nil, false},
+		{&dbus.Signal{Name: props + ".PropertiesChanged", Path: managerPath,
+			Body: []any{nm, map[string]dbus.Variant{"PrimaryConnection": dbus.MakeVariant(dbus.ObjectPath("/test"))}, []string{}}}, true},
+		{&dbus.Signal{Name: props + ".PropertiesChanged", Path: managerPath,
+			Body: []any{nm, map[string]dbus.Variant{"Connectivity": dbus.MakeVariant(uint32(4))}, []string{}}}, false},
+		{&dbus.Signal{Name: props + ".PropertiesChanged", Path: managerPath,
+			Body: []any{nm, map[string]dbus.Variant{}, []string{"ActiveConnections"}}}, true},
+		{&dbus.Signal{Name: nm + ".Settings.NewConnection"}, true},
+		{&dbus.Signal{Name: nm + ".Settings.Connection.Updated"}, true},
+		{&dbus.Signal{Name: activeIface + ".StateChanged"}, true},
+		{&dbus.Signal{Name: dbusIface + ".NameOwnerChanged", Body: []any{nm, "", ":1.42"}}, true},
+		{&dbus.Signal{Name: dbusIface + ".NameOwnerChanged", Body: []any{"unrelated", "", ":1.42"}}, false},
+		{&dbus.Signal{Name: vpnIface + ".StateChanged", Path: vpnPath, Body: []any{uint32(6)}}, true},
+		{&dbus.Signal{Name: vpnIface + ".StateChanged", Path: vpnPath, Body: []any{uint32(4)}}, false},
+	} {
+		if got := relevantNMEvent(tc.s); got != tc.want {
+			t.Fatalf("signal %+v: got %v, want %v", tc.s, got, tc.want)
+		}
+	}
+}

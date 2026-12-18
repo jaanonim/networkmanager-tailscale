@@ -36,7 +36,8 @@ type Backend interface {
 	SetRunning(context.Context, bool) error
 	Gateway(context.Context) (netip.Addr, error)
 	// Events must return promptly and close when ctx is cancelled. Events are hints,
-	// not authoritative snapshots. A periodic check covers missed notifications.
+	// not authoritative snapshots. Send an initial hint after each subscription,
+	// and another if the stream disconnects. Reconnect until ctx is cancelled.
 	Events(context.Context) <-chan struct{}
 }
 
@@ -48,17 +49,17 @@ var ErrAdoptStale = errors.New("Tailscale is no longer running for the requested
 var ErrServiceExit = errors.New("VPN service is stopping")
 
 type Options struct {
-	Activation, Poll, Request, Cleanup time.Duration
-	MaxMisses                          int
-	AdoptOnly                          bool
+	Activation, Retry, Request, Cleanup time.Duration
+	MaxMisses                           int
+	AdoptOnly                           bool
 }
 
 func (o Options) defaults() Options {
 	if o.Activation <= 0 {
 		o.Activation = 60 * time.Second
 	}
-	if o.Poll <= 0 {
-		o.Poll = 3 * time.Second
+	if o.Retry <= 0 {
+		o.Retry = 2 * time.Second
 	}
 	if o.Request <= 0 {
 		o.Request = 5 * time.Second
@@ -166,17 +167,24 @@ func Run(ctx context.Context, b Backend, id string, o Options, ready func(netip.
 		}
 	}
 	events := b.Events(ctx)
-	tick := time.NewTicker(o.Poll)
-	defer tick.Stop()
-	wait := func(c context.Context) error {
+	wait := func(c context.Context, retry time.Duration) error {
+		var wake <-chan time.Time
+		if retry > 0 {
+			timer := time.NewTimer(retry)
+			defer timer.Stop()
+			wake = timer.C
+		}
 		select {
 		case <-c.Done():
 			return c.Err()
-		case <-tick.C:
+		case <-wake:
 			return nil
 		case _, ok := <-events:
 			if !ok {
-				events = nil
+				if c.Err() != nil {
+					return c.Err()
+				}
+				return ErrEventStreamClosed
 			}
 			return nil
 		}
@@ -203,11 +211,14 @@ func Run(ctx context.Context, b Backend, id string, o Options, ready func(netip.
 		if s.State == "Running" {
 			break
 		}
-		if e = wait(act); e != nil {
+		if e = wait(act, 0); e != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			return ErrTimeout
+			if act.Err() != nil {
+				return ErrTimeout
+			}
+			return e
 		}
 	}
 	a, e := b.Gateway(act)
@@ -244,7 +255,11 @@ func Run(ctx context.Context, b Backend, id string, o Options, ready func(netip.
 	cancel()
 	misses := 0
 	for {
-		if e = wait(ctx); e != nil {
+		var retry time.Duration
+		if misses > 0 {
+			retry = o.Retry * time.Duration(misses)
+		}
+		if e = wait(ctx, retry); e != nil {
 			return e
 		}
 		q, done := context.WithTimeout(ctx, o.Request)
@@ -268,6 +283,8 @@ func Run(ctx context.Context, b Backend, id string, o Options, ready func(netip.
 		}
 		misses++
 		if misses >= o.MaxMisses {
+			// Uncertain state is not a request to stop an existing tunnel.
+			external = true
 			return errors.New("lost Tailscale connection")
 		}
 	}

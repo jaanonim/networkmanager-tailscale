@@ -107,30 +107,52 @@ func (c *Client) Gateway(ctx context.Context) (netip.Addr, error) {
 	}
 	return netip.Addr{}, errors.New("no usable control-plane address")
 }
+// State and preference changes can affect profile identity or WantRunning.
+// Ignore peer, traffic, engine and other unrelated notifications. Even a
+// prefs update with unchanged WantRunning can mean a profile switch.
+func isStateEvent(n ipn.Notify) bool {
+	return n.State != nil || n.Prefs != nil || n.ErrMessage != nil
+}
+
 func (c *Client) Events(ctx context.Context) <-chan struct{} {
 	ch := make(chan struct{}, 1)
 	go func() {
 		defer close(ch)
+		notify := func() {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+		delay := time.Second
 		for ctx.Err() == nil {
-			w, e := c.WatchIPNBus(ctx, 0)
-			if e == nil {
+			// Request a fresh initial state on every subscription. Suppress
+			// large netmap payloads and private keys on older daemons.
+			w, err := c.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialPrefs|ipn.NotifyNoPrivateKeys|ipn.NotifyNoNetMap)
+			if err == nil {
 				for {
-					_, e = w.Next()
-					if e != nil {
+					n, err := w.Next()
+					if err != nil {
 						break
 					}
-					select {
-					case ch <- struct{}{}:
-					default:
+					delay = time.Second
+					if isStateEvent(n) {
+						notify()
 					}
 				}
 				w.Close()
+				if ctx.Err() == nil {
+					notify() // State may have changed during daemon shutdown.
+				}
 			}
+			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return
-			case <-time.After(3 * time.Second):
+			case <-timer.C:
 			}
+			delay = min(2*delay, 30*time.Second)
 		}
 	}()
 	return ch

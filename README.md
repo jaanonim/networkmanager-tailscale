@@ -35,7 +35,7 @@ stores credentials or auth keys.
 
 * Go service with godbus and the official `tailscale.com/client/local` client.
   No Tailscale subprocess for activation, status, profile switching or shutdown.
-* `WatchIPNBus` events plus a fallback status poll. Only the `WantRunning` bit
+* `WatchIPNBus` state/preference events; no steady-state status polling. Only the `WantRunning` bit
   is edited; saved DNS, exit node, routes and authentication settings stay with
   Tailscale. NetworkManager receives minimal VPN metadata including an external
   control-plane gateway. NM may add a host route to that gateway; actual tunnel
@@ -159,8 +159,18 @@ compare-and-set in LocalAPI; avoid concurrent external Tailscale commands during
 activation and cleanup. An already-running matching profile can be adopted by
 NM; disconnecting from NM will stop it. A daemon externally started while NM
 is disconnected is picked up by the packaged `nm-tailscale-sync.service`.
-The synchronizer checks the exact running profile every two seconds (and
-retries when the base network or daemon is not ready). It asks NM to adopt an
+The synchronizer subscribes to Tailscale's IPN Bus (initial state and
+preferences, subsequent state/preference changes) and relevant NetworkManager
+D-Bus signals (active/base connections, saved profile changes and service
+ownership). It reconciles once at startup and on events, merging bursts over
+150 ms. Peer/traffic events are ignored. There is no periodic status poll in
+the synchronizer or active VPN monitor. Temporary errors use bounded backoff
+retries (five attempts after the first failure); an unavailable IPN stream is
+resubscribed with a 1–30 second backoff and fresh initial state. If NM accepts
+an adoption but fails to activate it, a 30-second event-only cooldown avoids
+self-triggered activation loops; it does not schedule another reconciliation.
+After the base connection becomes available, NM's change signal wakes the
+synchronizer. It asks NM to adopt an
 existing saved VPN connection with the matching profile ID, never a different
 profile or an unsaved account. Adoption does not start or switch tailscaled,
 and failed adoption leaves an externally running tunnel alone. Once adopted,

@@ -71,7 +71,7 @@ func (f *fake) external(s Snapshot) {
 	}
 }
 func opts() Options {
-	return Options{Activation: 90 * time.Millisecond, Poll: 5 * time.Millisecond, Request: 20 * time.Millisecond, Cleanup: 20 * time.Millisecond, MaxMisses: 3}
+	return Options{Activation: 90 * time.Millisecond, Retry: 5 * time.Millisecond, Request: 20 * time.Millisecond, Cleanup: 20 * time.Millisecond, MaxMisses: 3}
 }
 func TestValidIDs(t *testing.T) {
 	for _, id := range []string{"", "--reset", "remove", "a/b", "foo\n", "a b"} {

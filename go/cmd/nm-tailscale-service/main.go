@@ -194,8 +194,12 @@ func (p *plugin) run(ctx context.Context, s *session, id string) {
 		}
 		_ = p.emit("Failure", failure)
 	}
-	p.setStateLocked(stopped)
+	// Release the operation lock before notifying subscribers of the
+	// stopped state. An event-driven synchronizer can then adopt the
+	// next running profile without relying on a periodic retry.
+	s.lock.Close()
 	p.active = nil
+	p.setStateLocked(stopped)
 }
 func (p *plugin) shutdown() {
 	p.mu.Lock()
