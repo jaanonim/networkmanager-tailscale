@@ -44,8 +44,10 @@ type plugin struct {
 	owner    string
 }
 type session struct {
-	cancel context.CancelFunc
-	done   chan struct{}
+	cancel    context.CancelCauseFunc
+	done      chan struct{}
+	lock      *os.File
+	adoptOnly bool
 }
 
 func errVPN(name, description string) *dbus.Error {
@@ -99,8 +101,17 @@ func (p *plugin) Connect(sender dbus.Sender, c settings) *dbus.Error {
 	if p.active != nil || p.shutting {
 		return errVPN("AlreadyStarted", "Disconnect the active Tailscale VPN first")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &session{cancel: cancel, done: make(chan struct{})}
+	lock, lockErr := core.AcquireOperation()
+	if lockErr != nil {
+		return errVPN("AlreadyStarted", "A Tailscale VPN operation is in progress; retry shortly")
+	}
+	adoptOnly, markerErr := core.ConsumeAdoption(id)
+	if markerErr != nil {
+		lock.Close()
+		return errVPN("LaunchFailed", "Cannot read Tailscale adoption request")
+	}
+	ctx, cancel := context.WithCancelCause(context.Background())
+	s := &session{cancel: cancel, done: make(chan struct{}), lock: lock, adoptOnly: adoptOnly}
 	p.active = s
 	p.setStateLocked(starting)
 	go p.run(ctx, s, id)
@@ -128,7 +139,7 @@ func (p *plugin) Disconnect(sender dbus.Sender) *dbus.Error {
 func (p *plugin) stopLocked() {
 	if p.active != nil {
 		p.setStateLocked(stopping)
-		p.active.cancel()
+		p.active.cancel(context.Canceled)
 	}
 }
 func (p *plugin) NewSecrets(sender dbus.Sender, _ settings) *dbus.Error {
@@ -148,7 +159,9 @@ func (p *plugin) SetIp6Config(sender dbus.Sender, c dict) *dbus.Error { return p
 func (p *plugin) SetFailure(sender dbus.Sender, _ string) *dbus.Error { return p.Disconnect(sender) }
 func (p *plugin) run(ctx context.Context, s *session, id string) {
 	defer close(s.done)
-	e := core.Run(ctx, p.backend, id, core.Options{}, func(a netip.Addr) error {
+	defer s.lock.Close()
+	defer s.cancel(context.Canceled)
+	e := core.Run(ctx, p.backend, id, core.Options{AdoptOnly: s.adoptOnly}, func(a netip.Addr) error {
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		if p.active != s || p.state != starting || ctx.Err() != nil {
@@ -188,7 +201,11 @@ func (p *plugin) shutdown() {
 	p.mu.Lock()
 	p.shutting = true
 	s := p.active
-	p.stopLocked()
+	if s != nil {
+		// Service/NetworkManager shutdown is not a user VPN disconnect.
+		// Leave tailscaled running so the synchronizer can adopt it again.
+		s.cancel(core.ErrServiceExit)
+	}
 	p.mu.Unlock()
 	if s != nil {
 		select {

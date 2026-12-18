@@ -6,6 +6,13 @@ This release removes Python and does not override `plasma-nm`.
 
 ## Status and safety
 
+The external-state synchronization fix adds a persistent root service, an
+adopt-only activation mode and a shared runtime lock. The independent Go
+core is covered by regression tests for boot, external up/down/switch and
+failed adoption; the full Nix build and real NM/Tailscale integration still
+need local validation. The feature for browser-based account addition is
+not included in this branch.
+
 **Only the independent Go lifecycle core was compiled and tested in the authoring
 environment (13 mocked tests passed; see `core-test-results.txt`).** Nix was not
 installed, network access to Go module proxy was unavailable, and no Qt/KDE or
@@ -39,7 +46,7 @@ stores credentials or auth keys.
   upstream dependencies if binary substitutes are unavailable.
 * Same VPN service name and `profile-id` key as v0.2, so saved NM profiles can
   be retained. CLI importer retains the old deterministic UUID algorithm.
-* No fake vendorHash. The backend builds only our two binaries within the
+* No fake vendorHash. The backend builds only our three binaries within the
   Tailscale source module at build time, using `pkgs.tailscale.src`, its matching
   Go toolchain and `pkgs.tailscale.goModules` (fixed-output vendor tree). It does
   not modify the installed daemon. This is intentionally nixpkgs-specific, and
@@ -151,7 +158,41 @@ stopped without deliberately stopping a different profile. There is no atomic
 compare-and-set in LocalAPI; avoid concurrent external Tailscale commands during
 activation and cleanup. An already-running matching profile can be adopted by
 NM; disconnecting from NM will stop it. A daemon externally started while NM
-is disconnected is not automatically registered as an active NM VPN.
+is disconnected is picked up by the packaged `nm-tailscale-sync.service`.
+The synchronizer checks the exact running profile every two seconds (and
+retries when the base network or daemon is not ready). It asks NM to adopt an
+existing saved VPN connection with the matching profile ID, never a different
+profile or an unsaved account. Adoption does not start or switch tailscaled,
+and failed adoption leaves an externally running tunnel alone. Once adopted,
+an explicit disconnect from NM stops that profile. External `tailscale down`
+and `tailscale switch` are observed by the active VPN service, and the
+synchronizer picks up a new running profile when the old NM VPN has gone away.
+If duplicate saved connections refer to one profile, the most recently used
+one wins, with UUID as a deterministic tie breaker.
+
+The package installs a systemd unit and a NetworkManager.service drop-in
+with a Wants dependency. NixOS includes plugin packages in systemd.packages,
+so no extra module or flake input is needed. After an in-place upgrade with
+NetworkManager already running, start the synchronizer once if it has not
+been started by a NetworkManager restart:
+
+```sh
+sudo systemctl start nm-tailscale-sync.service
+systemctl status nm-tailscale-sync.service
+journalctl -b -u nm-tailscale-sync.service --no-pager
+```
+
+A root-owned runtime lock coordinates NM activation/cleanup and reconciliation.
+A pending adopt-only marker prevents delayed automatic activation from
+restarting a stopped profile. If an ambiguous transport failure leaves a
+pending marker, a subsequent manual activation of that profile may need
+one retry. The bridge still has no atomic transaction with external Tailscale
+clients; avoid simultaneous conflicting manual operations. Saved per-user
+connections may become eligible only after the user logs in; an NM-managed
+base connection is required. There is no automatic creation of new VPN
+connections, and no passwordless authorization rule is added. A service exit
+preserves the daemon's state when possible; NM may still explicitly request
+Disconnect during shutdown, which stops the profile as before.
 
 Login expiry and approval requirements currently produce a VPN login failure.
 Authenticate through the standard Tailscale client and try again. Headscale
@@ -173,7 +214,7 @@ cd go
 GOPROXY=off GOSUMDB=off go test -v ./core
 ```
 
-The Nix build also compiles both programs and runs service configuration, D-Bus
+The Nix build also compiles all three programs and runs service configuration, D-Bus
 introspection XML and importer UUID tests; the Plasma derivation runs a CTest
 which loads its shared library and checks metadata. No actual daemon is needed
 for those build-time checks. Live integration still needs a local test.
@@ -198,7 +239,8 @@ Live verification checklist: create a test profile, connect and verify peer
 reachability; disconnect and verify NM state and `tailscale status`; activate
 another saved profile; verify existing DNS/exit node settings are unchanged;
 try an expired profile; test external `tailscale down` and external switching;
-restart NM locally and confirm cleanup. Test an actual Plasma editor save/reopen.
+restart NM locally and check adoption; reboot with a running saved profile;
+run external tailscale up/down and verify that the NM active connection follows. Test an actual Plasma editor save/reopen.
 Use local access and avoid production connectivity. Logs may contain account
 names or auth links; redact sensitive content before sharing.
 

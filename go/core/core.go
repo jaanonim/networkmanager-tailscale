@@ -44,10 +44,13 @@ var ErrLogin = errors.New("Tailscale login or machine approval required")
 var ErrExternal = errors.New("Tailscale changed outside NetworkManager")
 var ErrMissing = errors.New("saved Tailscale profile does not exist")
 var ErrTimeout = errors.New("Tailscale activation timed out")
+var ErrAdoptStale = errors.New("Tailscale is no longer running for the requested profile")
+var ErrServiceExit = errors.New("VPN service is stopping")
 
 type Options struct {
 	Activation, Poll, Request, Cleanup time.Duration
 	MaxMisses                          int
+	AdoptOnly                          bool
 }
 
 func (o Options) defaults() Options {
@@ -95,7 +98,7 @@ func Run(ctx context.Context, b Backend, id string, o Options, ready func(netip.
 	touched := false
 	external := false
 	defer func() {
-		if !touched || external {
+		if !touched || external || errors.Is(context.Cause(ctx), ErrServiceExit) {
 			return
 		}
 		clean, done := context.WithTimeout(context.Background(), o.Cleanup)
@@ -129,6 +132,9 @@ func Run(ctx context.Context, b Backend, id string, o Options, ready func(netip.
 	if act.Err() != nil {
 		return act.Err()
 	}
+	if o.AdoptOnly && !MatchesRunning(s, id) {
+		return ErrAdoptStale
+	}
 	if s.Current != id {
 		touched = true
 		if e = b.Switch(act, id); e != nil {
@@ -146,11 +152,17 @@ func Run(ctx context.Context, b Backend, id string, o Options, ready func(netip.
 	if act.Err() != nil {
 		return act.Err()
 	}
-	touched = true
-	// Only the WantRunning bit is changed, not routes, DNS, exit nodes or auth.
-	if !s.WantRunning {
-		if e = b.SetRunning(act, true); e != nil {
-			return e
+	if o.AdoptOnly {
+		if !MatchesRunning(s, id) {
+			return ErrAdoptStale
+		}
+	} else {
+		touched = true
+		// Only the WantRunning bit is changed, not routes, DNS, exit nodes or auth.
+		if !s.WantRunning {
+			if e = b.SetRunning(act, true); e != nil {
+				return e
+			}
 		}
 	}
 	events := b.Events(ctx)
@@ -177,6 +189,9 @@ func Run(ctx context.Context, b Backend, id string, o Options, ready func(netip.
 		if s.Current != id {
 			external = true
 			return ErrExternal
+		}
+		if o.AdoptOnly && !MatchesRunning(s, id) {
+			return ErrAdoptStale
 		}
 		if loginState(s.State) {
 			return ErrLogin
@@ -223,6 +238,9 @@ func Run(ctx context.Context, b Backend, id string, o Options, ready func(netip.
 	if e = ready(a); e != nil {
 		return e
 	}
+	// Adopted tunnels belong to NM only after reporting successful activation.
+	// Never stop an externally started tunnel merely because adoption failed.
+	touched = true
 	cancel()
 	misses := 0
 	for {

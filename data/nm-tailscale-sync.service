@@ -1,0 +1,11 @@
+[Unit]
+Description=Synchronize already-running Tailscale profiles with NetworkManager
+After=NetworkManager.service tailscaled.service
+PartOf=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=@sync@
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
