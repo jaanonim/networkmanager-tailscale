@@ -55,47 +55,47 @@ func candidate(path dbus.ObjectPath, s settings) (core.SavedVPN, bool) {
 	return core.SavedVPN{Path: string(path), UUID: uuid, ProfileID: data[core.ProfileKey], LastUsed: stamp}, true
 }
 
-func hasActiveVPN(ctx context.Context, bus *dbus.Conn) (bool, error) {
+func hasActiveVPN(ctx context.Context, bus *dbus.Conn) (busy, activated bool, err error) {
 	v, err := getProperty(ctx, bus.Object(nm, managerPath), nm, "ActiveConnections")
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	paths, ok := v.Value().([]dbus.ObjectPath)
 	if !ok {
-		return false, errors.New("invalid NetworkManager active connection list")
+		return false, false, errors.New("invalid NetworkManager active connection list")
 	}
 	for _, path := range paths {
 		var p map[string]dbus.Variant
 		if err := bus.Object(nm, path).CallWithContext(ctx, props+".GetAll", 0, activeIface).Store(&p); err != nil {
-			return false, err
+			return false, false, err
 		}
 		vpn, ok := p["Vpn"].Value().(bool)
 		if !ok {
-			return false, errors.New("invalid active connection type")
+			return false, false, errors.New("invalid active connection type")
 		}
 		if !vpn {
 			continue
 		}
 		state, ok := p["State"].Value().(uint32)
 		if !ok {
-			return false, errors.New("invalid active VPN state")
+			return false, false, errors.New("invalid active VPN state")
 		}
 		if state == 4 { // NM_ACTIVE_CONNECTION_STATE_DEACTIVATED
 			continue
 		}
 		conn, ok := p["Connection"].Value().(dbus.ObjectPath)
 		if !ok || conn == "/" {
-			return false, errors.New("missing active VPN settings")
+			return false, false, errors.New("missing active VPN settings")
 		}
 		s, err := readSettings(ctx, bus, conn)
 		if err != nil {
-			return false, err // fail closed; an activation might be in progress
+			return false, false, err // fail closed; an activation might be in progress
 		}
 		if isTailscale(s) {
-			return true, nil
+			return true, state == 2, nil
 		}
 	}
-	return false, nil
+	return false, false, nil
 }
 
 func savedVPNs(ctx context.Context, bus *dbus.Conn) ([]core.SavedVPN, error) {
@@ -127,22 +127,43 @@ func rejectedByNM(err error) bool {
 	return errors.As(err, &ep) && ep != nil && strings.HasPrefix(ep.Name, nm+".")
 }
 
-func reconcile(ctx context.Context, bus *dbus.Conn, backend core.Backend) error {
+// Prevent an NM activation failure from immediately generating another
+// automatic activation via its own StateChanged/ActiveConnections signals.
+// The cooldown itself never wakes the service.
+type adoptionAttempt struct {
+	uuid string
+	at   time.Time
+}
+
+func (a *adoptionAttempt) reconcile(ctx context.Context, bus *dbus.Conn, backend core.Backend) error {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	lock, err := core.AcquireOperation()
-	if errors.Is(err, core.ErrOperationBusy) {
+	s, err := backend.Snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	if !core.MatchesRunning(s, s.Current) {
+		*a = adoptionAttempt{}
 		return nil
 	}
+	busy, activated, err := hasActiveVPN(ctx, bus)
+	if activated {
+		*a = adoptionAttempt{}
+	}
+	if err != nil || busy {
+		return err
+	}
+	// Check NM before locking: the active VPN holds the lock for its whole
+	// lifetime, and must not create spurious retry work.
+	lock, err := core.AcquireOperation()
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	s, err := backend.Snapshot(ctx)
-	if err != nil || !core.MatchesRunning(s, s.Current) {
-		return err
+	busy, activated, err = hasActiveVPN(ctx, bus)
+	if activated {
+		*a = adoptionAttempt{}
 	}
-	busy, err := hasActiveVPN(ctx, bus)
 	if err != nil || busy {
 		return err
 	}
@@ -161,6 +182,9 @@ func reconcile(ctx context.Context, bus *dbus.Conn, backend core.Backend) error 
 	target, ok := core.AdoptionTarget(s, saved, false)
 	if !ok {
 		return nil // user has not saved this profile in NetworkManager
+	}
+	if a.uuid == target.UUID && time.Since(a.at) < 30*time.Second {
+		return nil
 	}
 	// Recheck after the NM reads; never request activation on a stale snapshot.
 	s, err = backend.Snapshot(ctx)
@@ -185,6 +209,7 @@ func reconcile(ctx context.Context, bus *dbus.Conn, backend core.Backend) error 
 		}
 		return err
 	}
+	*a = adoptionAttempt{uuid: target.UUID, at: time.Now()}
 	log.Print("requested adoption of an already-running Tailscale profile")
 	return nil
 }
@@ -193,30 +218,39 @@ func run(ctx context.Context) error {
 	if os.Geteuid() != 0 {
 		return errors.New("must run as root under systemd")
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	bus, err := dbus.ConnectSystemBus()
 	if err != nil {
 		return err
 	}
 	defer bus.Close()
+
+	// Register before the first snapshot: notifications arriving during
+	// initial reconciliation must trigger a subsequent pass.
+	signals := make(chan *dbus.Signal, 64)
+	bus.Signal(signals)
+	defer bus.RemoveSignal(signals)
+	if err := subscribeNM(ctx, bus); err != nil {
+		return err
+	}
 	backend := tsclient.New()
-	tick := time.NewTicker(2 * time.Second)
-	defer tick.Stop()
+	changes := mergeEvents(ctx, bus.Context(), backend.Events(ctx), signals)
+	var attempt adoptionAttempt
 	failed := false
-	for {
-		err := reconcile(ctx, bus, backend)
+	err = core.ReconcileOnChanges(ctx, changes, 150*time.Millisecond, time.Second, 5, func(ctx context.Context) error {
+		err := attempt.reconcile(ctx, bus, backend)
 		if err != nil && !failed && ctx.Err() == nil {
 			// No raw LocalAPI/NM errors: they may contain sensitive settings.
 			log.Print("waiting for Tailscale and NetworkManager state synchronization")
 		}
 		failed = err != nil
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-bus.Context().Done():
-			return errors.New("system bus disconnected")
-		case <-tick.C:
-		}
+		return err
+	})
+	if ctx.Err() != nil {
+		return nil
 	}
+	return err
 }
 
 func main() {
