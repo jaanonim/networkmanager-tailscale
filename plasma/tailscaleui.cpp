@@ -64,20 +64,41 @@ public:
         });
         connect(id, &QLineEdit::textChanged, this, [this] { notifyChanged(); });
         connect(refresh, &QPushButton::clicked, this, [this] { refreshProfiles(); });
+        // Own exactly one reusable process and one timeout for this editor.
+        // Set them up before scheduling any work.
+        process = new QProcess(this);
+        process->setObjectName(QStringLiteral("tailscaleProfileHelper"));
+        timeout = new QTimer(this);
+        timeout->setSingleShot(true);
+        timeout->setInterval(10000);
+        connect(timeout, &QTimer::timeout, process, &QProcess::kill);
+        connect(process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
+            if (e == QProcess::FailedToStart) {
+                timeout->stop();
+                note->setText(tr("Could not start the Tailscale profile helper. Enter an existing profile ID manually."));
+            }
+        });
+        connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+                this, [this](int code, QProcess::ExitStatus status) {
+            timeout->stop();
+            profilesFinished(code, status);
+        });
         // Only launch the helper after KDE has finished constructing the editor.
         QTimer::singleShot(0, this, [this] { refreshProfiles(); });
     }
 
     ~TailscaleWidget() override {
-        // QProcess destruction can finish a running process synchronously.
-        // Remove callbacks before QWidget tears down the child controls.
-        if (auto *p = process) {
-            process = nullptr;
-            QObject::disconnect(p, nullptr, this, nullptr);
-            if (p->state() != QProcess::NotRunning)
-                p->kill();
-            delete p;
+        // This runs before QWidget destroys any of the child controls.
+        // QProcess::kill()/waitForFinished() can emit signals synchronously;
+        // never allow callbacks to access the editor once teardown begins.
+        timeout->stop();
+        QObject::disconnect(process, nullptr, this, nullptr);
+        if (process->state() != QProcess::NotRunning) {
+            process->kill();
+            process->waitForFinished(2000);
         }
+        delete process;
+        process = nullptr;
     }
 
     void loadConfig(const NetworkManager::Setting::Ptr &s) override {
@@ -106,6 +127,7 @@ private:
     QLabel *note;
     NMStringMap saved;
     QProcess *process = nullptr;
+    QTimer *timeout = nullptr;
     QPointer<QLineEdit> connectionName;
     bool automaticName = true;
     bool nameEdited = false;
@@ -134,53 +156,41 @@ private:
     }
 
     void refreshProfiles() {
-        if (process) return;
-        process = new QProcess(this);
-        auto p = process;
+        if (process->state() != QProcess::NotRunning) return;
         // Runs as the desktop user, never root. LocalAPI permissions still apply.
-        connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError e) {
-            if (process == p && e == QProcess::FailedToStart) {
-                note->setText(tr("Could not start the Tailscale profile helper. Enter an existing profile ID manually."));
-                process = nullptr;
-                p->deleteLater();
+        timeout->start();
+        process->start(QStringLiteral("@profileHelper@"), {QStringLiteral("--json")});
+    }
+
+    void profilesFinished(int code, QProcess::ExitStatus status) {
+        QJsonParseError err;
+        const auto doc = QJsonDocument::fromJson(process->readAllStandardOutput(), &err);
+        if (status != QProcess::NormalExit || code != 0 || err.error != QJsonParseError::NoError || !doc.isArray()) {
+            note->setText(tr("Could not list Tailscale accounts. Check Tailscale permissions or enter the ID manually."));
+        } else {
+            QSignalBlocker blocker(choices);
+            choices->clear();
+            choices->addItem(tr("Choose an account"), QString());
+            for (const auto &value : doc.array()) {
+                const auto obj = value.toObject();
+                const auto pid = obj.value(QStringLiteral("id")).toString();
+                if (!validId(pid)) continue;
+                const auto tailnet = obj.value(QStringLiteral("tailnet")).toString().simplified();
+                const auto account = obj.value(QStringLiteral("account")).toString().simplified();
+                const auto network = !tailnet.isEmpty() ? tailnet : (!account.isEmpty() ? account : pid);
+                QString label = network;
+                if (!account.isEmpty() && account != network)
+                    label += QStringLiteral(" — ") + account;
+                choices->addItem(label, pid);
+                choices->setItemData(choices->count() - 1,
+                                     QStringLiteral("Tailscale - ") + network,
+                                     Qt::UserRole + 1);
             }
-        });
-        connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-                [this, p](int code, QProcess::ExitStatus status) {
-            if (process != p) return;
-            QJsonParseError err;
-            const auto doc = QJsonDocument::fromJson(p->readAllStandardOutput(), &err);
-            if (status != QProcess::NormalExit || code != 0 || err.error != QJsonParseError::NoError || !doc.isArray()) {
-                note->setText(tr("Could not list Tailscale accounts. Check Tailscale permissions or enter the ID manually."));
-            } else {
-                QSignalBlocker blocker(choices);
-                choices->clear();
-                choices->addItem(tr("Choose an account"), QString());
-                for (const auto &value : doc.array()) {
-                    const auto obj = value.toObject();
-                    const auto pid = obj.value(QStringLiteral("id")).toString();
-                    if (!validId(pid)) continue;
-                    const auto tailnet = obj.value(QStringLiteral("tailnet")).toString().simplified();
-                    const auto account = obj.value(QStringLiteral("account")).toString().simplified();
-                    const auto network = !tailnet.isEmpty() ? tailnet : (!account.isEmpty() ? account : pid);
-                    QString label = network;
-                    if (!account.isEmpty() && account != network)
-                        label += QStringLiteral(" — ") + account;
-                    choices->addItem(label, pid);
-                    choices->setItemData(choices->count() - 1,
-                                         QStringLiteral("Tailscale - ") + network,
-                                         Qt::UserRole + 1);
-                }
-                const int match = choices->findData(id->text().trimmed());
-                if (match >= 0) choices->setCurrentIndex(match);
-                note->setText(choices->count() > 1 ? tr("Select a saved account. Tailscale retains its login and networking settings.")
-                                                   : tr("No saved accounts. Sign in with Tailscale first."));
-            }
-            process = nullptr;
-            p->deleteLater();
-        });
-        QTimer::singleShot(10000, p, [p] { if (p->state() != QProcess::NotRunning) p->kill(); });
-        p->start(QStringLiteral("@profileHelper@"), {QStringLiteral("--json")});
+            const int match = choices->findData(id->text().trimmed());
+            if (match >= 0) choices->setCurrentIndex(match);
+            note->setText(choices->count() > 1 ? tr("Select a saved account. Tailscale retains its login and networking settings.")
+                                               : tr("No saved accounts. Sign in with Tailscale first."));
+        }
     }
 };
 
