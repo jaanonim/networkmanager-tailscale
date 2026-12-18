@@ -1,6 +1,6 @@
 # NetworkManager Tailscale
 
-> **This project was generated entirely by ChatGPT (OpenAI), based on the maintainer's requirements, testing, and feedback.** It is an experimental, AI-generated project. It is not affiliated with Tailscale, KDE, or the NetworkManager project.
+> **This project was generated entirely by ChatGPT (OpenAI GPT-6.2), based on the maintainer's requirements, testing, and feedback.** It is an experimental, AI-generated project. It is not affiliated with Tailscale, KDE, or the NetworkManager project.
 
 Manage saved Tailscale and Headscale connections directly from KDE Plasma's native network settings and system tray, just like other NetworkManager VPNs.
 
