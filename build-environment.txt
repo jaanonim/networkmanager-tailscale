@@ -1,3 +1,0 @@
-go version go1.23.2 linux/amd64
-nix: not installed
-Full Go compilation, Nix evaluation/build and Plasma module loading not performed.
