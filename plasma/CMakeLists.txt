@@ -36,6 +36,13 @@ install(TARGETS plasmanetworkmanagement_tailscaleui LIBRARY DESTINATION "${QT_PL
 include(CTest)
 if(BUILD_TESTING)
     add_executable(plugin-load-test plugin-load-test.cpp)
-    target_link_libraries(plugin-load-test PRIVATE Qt6::Core)
+    target_include_directories(plugin-load-test PRIVATE
+        "${PLASMA_NM_SOURCE}/libs/editor"
+        "${PLASMA_NM_SOURCE}/libs/editor/widgets"
+        "${PLASMA_NM_SOURCE}/libs"
+        "${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(plugin-load-test PRIVATE
+        "${EDITOR_LIB}" KF6::CoreAddons KF6::WidgetsAddons KF6::NetworkManagerQt Qt6::Widgets PkgConfig::LIBNM)
     add_test(NAME load-vpn-module COMMAND plugin-load-test "$<TARGET_FILE:plasmanetworkmanagement_tailscaleui>")
+    set_tests_properties(load-vpn-module PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()

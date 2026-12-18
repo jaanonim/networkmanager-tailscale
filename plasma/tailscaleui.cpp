@@ -11,6 +11,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPointer>
 #include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
@@ -28,12 +29,15 @@ bool validId(const QString &id) {
 
 class TailscaleWidget : public SettingWidget {
 public:
-    explicit TailscaleWidget(const NetworkManager::VpnSetting::Ptr &s, QWidget *parent)
+    explicit TailscaleWidget(const NetworkManager::VpnSetting::Ptr &s, QWidget *parent, bool allowRename = true)
         : SettingWidget(s ? s : NetworkManager::VpnSetting::Ptr(new NetworkManager::VpnSetting), parent)
+        , automaticName(allowRename)
     {
         auto layout = new QFormLayout(this);
         choices = new QComboBox(this);
+        choices->setObjectName(QStringLiteral("tailscaleProfile"));
         id = new QLineEdit(this);
+        id->setObjectName(QStringLiteral("tailscaleProfileId"));
         note = new QLabel(tr("Sign in using Tailscale first, then select an account here."), this);
         note->setWordWrap(true);
         auto refresh = new QPushButton(tr("Refresh saved accounts"), this);
@@ -41,21 +45,48 @@ public:
         layout->addRow(tr("Profile ID:"), id);
         layout->addRow(refresh);
         layout->addRow(note);
-        connect(choices, qOverload<int>(&QComboBox::activated), this, [this](int index) {
-            if (index >= 0 && validId(choices->itemData(index).toString()))
-                id->setText(choices->itemData(index).toString());
-        });
-        connect(id, &QLineEdit::textChanged, this, [this] { slotWidgetChanged(); });
-        connect(refresh, &QPushButton::clicked, this, [this] { refreshProfiles(); });
-        watchChangedSetting();
+        // KDE's ConnectionEditorTabWidget owns this named line edit. There is
+        // no public VPN API for setting the connection name. Look only inside
+        // the supplied editor, never in the application's other windows.
+        if (allowRename && parent) {
+            connectionName = parent->findChild<QLineEdit *>(QStringLiteral("connectionName"));
+            if (connectionName) {
+                nameEdited = connectionName->isModified();
+                connect(connectionName.data(), &QLineEdit::textEdited, this,
+                        [this] { nameEdited = true; });
+            }
+        }
+        // Populate before connecting change signals. Loading settings must not
+        // mark the connection as edited.
         if (s) loadConfig(s);
-        refreshProfiles();
+        connect(choices, qOverload<int>(&QComboBox::activated), this, [this](int index) {
+            selectProfile(index);
+        });
+        connect(id, &QLineEdit::textChanged, this, [this] { notifyChanged(); });
+        connect(refresh, &QPushButton::clicked, this, [this] { refreshProfiles(); });
+        // Only launch the helper after KDE has finished constructing the editor.
+        QTimer::singleShot(0, this, [this] { refreshProfiles(); });
+    }
+
+    ~TailscaleWidget() override {
+        // QProcess destruction can finish a running process synchronously.
+        // Remove callbacks before QWidget tears down the child controls.
+        if (auto *p = process) {
+            process = nullptr;
+            QObject::disconnect(p, nullptr, this, nullptr);
+            if (p->state() != QProcess::NotRunning)
+                p->kill();
+            delete p;
+        }
     }
 
     void loadConfig(const NetworkManager::Setting::Ptr &s) override {
         auto vpn = s.dynamicCast<NetworkManager::VpnSetting>();
         if (!vpn) return;
         saved = vpn->data();
+        if (!saved.value(key).isEmpty())
+            automaticName = false; // Preserve names of existing connections.
+        const QSignalBlocker blocker(id);
         id->setText(saved.value(key));
     }
     void loadSecrets(const NetworkManager::Setting::Ptr &) override {}
@@ -75,6 +106,32 @@ private:
     QLabel *note;
     NMStringMap saved;
     QProcess *process = nullptr;
+    QPointer<QLineEdit> connectionName;
+    bool automaticName = true;
+    bool nameEdited = false;
+
+    void notifyChanged() {
+        slotWidgetChanged();
+        Q_EMIT settingChanged();
+    }
+
+    void selectProfile(int index) {
+        const auto pid = choices->itemData(index).toString();
+        if (!validId(pid)) return;
+        {
+            // Publish one change after both fields have been updated.
+            const QSignalBlocker blocker(id);
+            id->setText(pid);
+        }
+        if (automaticName && !nameEdited && connectionName && !connectionName->isModified()) {
+            const auto suggested = choices->itemData(index, Qt::UserRole + 1).toString();
+            if (!suggested.isEmpty()) {
+                const QSignalBlocker blocker(connectionName.data());
+                connectionName->setText(suggested);
+            }
+        }
+        notifyChanged();
+    }
 
     void refreshProfiles() {
         if (process) return;
@@ -82,7 +139,7 @@ private:
         auto p = process;
         // Runs as the desktop user, never root. LocalAPI permissions still apply.
         connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError e) {
-            if (e == QProcess::FailedToStart) {
+            if (process == p && e == QProcess::FailedToStart) {
                 note->setText(tr("Could not start the Tailscale profile helper. Enter an existing profile ID manually."));
                 process = nullptr;
                 p->deleteLater();
@@ -90,6 +147,7 @@ private:
         });
         connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
                 [this, p](int code, QProcess::ExitStatus status) {
+            if (process != p) return;
             QJsonParseError err;
             const auto doc = QJsonDocument::fromJson(p->readAllStandardOutput(), &err);
             if (status != QProcess::NormalExit || code != 0 || err.error != QJsonParseError::NoError || !doc.isArray()) {
@@ -102,11 +160,16 @@ private:
                     const auto obj = value.toObject();
                     const auto pid = obj.value(QStringLiteral("id")).toString();
                     if (!validId(pid)) continue;
-                    QString label = obj.value(QStringLiteral("tailnet")).toString();
-                    const auto account = obj.value(QStringLiteral("account")).toString();
-                    if (!account.isEmpty()) label += QStringLiteral(" — ") + account;
-                    if (label.isEmpty()) label = pid;
+                    const auto tailnet = obj.value(QStringLiteral("tailnet")).toString().simplified();
+                    const auto account = obj.value(QStringLiteral("account")).toString().simplified();
+                    const auto network = !tailnet.isEmpty() ? tailnet : (!account.isEmpty() ? account : pid);
+                    QString label = network;
+                    if (!account.isEmpty() && account != network)
+                        label += QStringLiteral(" — ") + account;
                     choices->addItem(label, pid);
+                    choices->setItemData(choices->count() - 1,
+                                         QStringLiteral("Tailscale - ") + network,
+                                         Qt::UserRole + 1);
                 }
                 const int match = choices->findData(id->text().trimmed());
                 if (match >= 0) choices->setCurrentIndex(match);
@@ -129,8 +192,8 @@ public:
         return new TailscaleWidget(s, parent);
     }
     SettingWidget *askUser(const NetworkManager::VpnSetting::Ptr &s, const QStringList &, QWidget *parent) override {
-        // The backend never requests secrets. Return a valid widget for the interface.
-        return new TailscaleWidget(s, parent);
+        // The backend never requests secrets. Do not rename an auth dialog.
+        return new TailscaleWidget(s, parent, false);
     }
     QString suggestedFileName(const NetworkManager::ConnectionSettings::Ptr &) const override { return {}; }
 };
